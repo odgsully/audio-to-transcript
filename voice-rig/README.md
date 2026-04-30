@@ -37,10 +37,14 @@ dictating code character-by-character.
   ◄── streamed Opus/MP3 audio ─────── Tailscale ────◄──    │   Parakeet+EOU   │
   Shortcut: Play Sound                                      │   (Swift helper) │
                                                             ├──────────────────┤
-                                                            │ Brain: Claude    │
-                                                            │  Agent SDK       │
-                                                            │  (Python, async) │
-                                                            │  session cache   │
+                                                            │ Brain: opencode  │
+                                                            │  (sst) serve +   │
+                                                            │  Python SDK      │
+                                                            │  → Claude Sonnet │
+                                                            │    4.6 (default) │
+                                                            │  → Qwen2.5-Coder │
+                                                            │    -32B MLX      │
+                                                            │    (fallback)    │
                                                             ├──────────────────┤
                                                             │ TTS: Kokoro-82M  │
                                                             │  via mlx-audio   │
@@ -65,10 +69,12 @@ Backed by research in `research/`. Snapshot:
 | **Capture** | Shortcut `Record Audio` → m4a | Raw audio is cleaner than `Dictate Text`; do real STT server-side |
 | **Transport** | Tailscale (phone on power, no exit node) | Survives Wi-Fi↔cellular handoffs; no port-forwarding |
 | **STT** | FluidAudio Parakeet TDT 0.6B (CoreML/ANE) + EOU model | ~0.19s/utterance, end-of-utterance detection, ANE-resident |
-| **Brain** | Claude Agent SDK (Python), persistent FastAPI process | No cold start per request; native streaming; cleaner session handle than `claude --resume` |
+| **Harness** | opencode (sst) `opencode serve` + opencode-sdk-python | Real HTTP+SSE+OpenAPI; supports Claude API and local backends in the same harness; user already has it downloaded |
+| **Brain (default)** | Claude Sonnet 4.6 via opencode | "Great code" goal — 79.6% SWE-bench Verified, ~6 pts above best fitting local; ~$10–40/mo at typical voice-rig usage with prompt caching |
+| **Brain (fallback)** | Qwen2.5-Coder-32B-Instruct (4-bit MLX) via opencode | ~50 tok/s, ~20 GB resident; opt-in for offline / cost-conscious / privacy tasks |
 | **TTS** | Kokoro-82M via `mlx-audio --stream` | Streams PCM as text arrives, ~1–2s time-to-first-audio, natural quality, fully local |
 | **Server** | FastAPI + uvicorn behind a `launchd` service | Survives reboot; one persistent Python process |
-| **Permissions** | `.claude/settings.json` allowlist + `permission_mode="acceptEdits"` | Edits and tests allowed; `git push`, `rm -rf`, `.git/**` denied |
+| **Permissions** | opencode permissions config + repo allowlist | Edits and tests allowed; `git push`, `rm -rf`, `.git/**` denied |
 
 ---
 
@@ -85,23 +91,25 @@ Backed by research in `research/`. Snapshot:
 - `/turn` returns "you said: <transcript>" via Kokoro.
 - Acceptance: speak something, hear it spoken back accurately.
 
-**Phase 2 — Claude Agent SDK integration (1–2 evenings)**
-- Python SDK, persistent client, `cwd` per request.
-- Session cache: dict `{user_id: session_id}` with 10-minute TTL; resume on subsequent turns.
-- `.claude/settings.json` with allow/deny lists scoped to the dev directories.
-- System prompt appended: *"Be brief. Speak in 1–2 sentences. Avoid code blocks. Bullet results."*
+**Phase 2 — opencode + Claude Sonnet 4.6 integration (1–2 evenings)**
+- Run `opencode serve` as a launchd service; FastAPI calls it via opencode-sdk-python.
+- Configure Anthropic provider with prompt caching enabled.
+- Session cache: dict `{user_id: opencode_session_id}` with 10-minute TTL; resume on subsequent turns.
+- opencode permissions config with allow/deny lists scoped to the dev directories.
+- System prompt: *"Be brief. Speak in 1–2 sentences. Avoid code blocks. Bullet results."*
 - Acceptance: *"in audio-to-transcript, what does transcribe.py do?"* → spoken summary.
 
 **Phase 3 — Streaming + status (1–2 evenings)**
-- `--output-format stream-json --include-partial-messages` → push token deltas through to Kokoro chunked at clause boundaries.
+- Subscribe to opencode's SSE event stream → push assistant text deltas through to Kokoro chunked at clause boundaries.
 - Tool-use events → spoken status: *"running tests…"*, *"tests passed"*, *"edit applied"*.
-- Server streams Opus/MP3 chunks via HTTP chunked transfer or WebSocket.
+- Server streams Opus/MP3 chunks via HTTP chunked transfer or WebSocket back to the phone.
 - Acceptance: first audible response within ~2s of finishing speaking.
 
 **Phase 4 — Driving polish (1 evening)**
-- Verbal cancel: *"stop"* / *"cancel"* mid-turn aborts the SDK call (server holds an asyncio task handle keyed by session).
+- Verbal cancel: *"stop"* / *"cancel"* mid-turn aborts the opencode session (server holds an asyncio task handle keyed by session).
 - Hard timeout per turn (~90s).
 - *"Repeat that"* handler that replays last response without burning a model call.
+- Verbal *"use local"* / *"use Claude"* swaps the opencode session backend mid-conversation.
 - Quiet retry on Tailscale flakes (cell-tower handoffs).
 - Acceptance: drive a 20-minute route, complete 3 real coding tasks.
 
@@ -114,11 +122,15 @@ Backed by research in `research/`. Snapshot:
 
 ## Open decisions
 
-1. **Brain: Claude API (cloud) vs local LLM (Ollama / MLX)?**
-   For coding quality, Claude Code is dramatically better. Pure-local
-   (Qwen2.5-Coder, Llama 3.3) is doable but the gap is real on actual tasks.
-   Recommendation: **Claude API for the brain, everything else local.**
-   Pure-local only if privacy/offline is the dealbreaker.
+1. **Brain: Claude API vs local LLM?** — **RESOLVED.**
+   See [`research/local-compute-options.md`](research/local-compute-options.md)
+   for the data. Verdict: opencode harness, Claude Sonnet 4.6 default, local
+   Qwen2.5-Coder-32B (MLX) configured as fallback. Best-fitting local model
+   (GLM-4.7) trails Sonnet 4.6 by ~6 SWE-bench points and the gap widens on
+   multi-file agentic work — too large to give up given the "great code"
+   goal. Claude API at typical voice-rig usage runs ~$10–40/mo with prompt
+   caching, which is not "overspending." opencode keeps the local fallback
+   path open without lock-in.
 
 2. **STT helper language: Swift vs Python wrapper?**
    FluidAudio's best path is Swift; Python wrappers exist but lag. A ~50-line
@@ -170,7 +182,8 @@ voice-rig/
 ├── README.md                          ← this file
 ├── research/
 │   ├── apple-silicon-stt-tts.md       ← STT/TTS landscape, iOS Shortcuts/CarPlay, Tailscale
-│   └── claude-code-integration.md     ← Agent SDK, sessions, permissions, streaming
+│   ├── claude-code-integration.md     ← Agent SDK reference patterns (sessions, permissions, streaming)
+│   └── local-compute-options.md       ← M2 Ultra capability, local model + harness landscape, verdict
 ├── server/                            ← Phase 0+ FastAPI service (not yet built)
 │   ├── main.py
 │   ├── stt.py
@@ -187,6 +200,6 @@ voice-rig/
 
 ## Next step
 
-Pick the brain (decision #1). Then lay down Phase 0: FastAPI stub, the iOS
-Shortcut spec, and a `launchd` plist. That gets a working
+Decision #1 is resolved. Phase 0 is the next concrete build step: FastAPI
+stub, the iOS Shortcut spec, and a `launchd` plist. That gets a working
 button-to-canned-response loop in one evening.
