@@ -75,6 +75,48 @@ Backed by research in `research/`. Snapshot:
 | **TTS** | Kokoro-82M via `mlx-audio --stream` | Streams PCM as text arrives, ~1–2s time-to-first-audio, natural quality, fully local |
 | **Server** | FastAPI + uvicorn behind a `launchd` service | Survives reboot; one persistent Python process |
 | **Permissions** | opencode permissions config + repo allowlist | Edits and tests allowed; `git push`, `rm -rf`, `.git/**` denied |
+| **Repos** | Local checkouts on Mac Studio, registered in `server/repos.yaml`, voice session works on a dedicated `voice/...` branch | Phone never talks to GitHub directly; everything routes through the Mac via existing `gh auth` / SSH; never edits or pushes to `main` |
+
+---
+
+## GitHub workflow
+
+Local checkouts on the Mac Studio are the source of truth. opencode operates
+with `cwd` pointed at a registered local repo path. The phone never talks to
+GitHub directly — everything routes through the Mac, using the existing
+`gh auth` / SSH keys.
+
+**Repo registry.** `server/repos.yaml` maps spoken names to local paths:
+
+```yaml
+audio-to-transcript: ~/code/audio-to-transcript
+work-app: ~/code/work/main-app
+notes: ~/code/personal/notes
+```
+
+Saying *"in audio-to-transcript, …"* resolves the name and pins the opencode
+session's `cwd` to that path. Exact-name registry beats fuzzy match — STT in
+road noise plus similar repo names would mis-route too often.
+
+**Per-session lifecycle**
+
+1. **Session start:** server runs `git fetch && git pull --ff-only origin <default-branch>` in parallel with STT (invisible). If there are local uncommitted changes, TTS asks: *"you have uncommitted changes on main, want me to stash?"*
+2. **Working branch:** server creates and checks out `voice/<YYYY-MM-DD>-<short-topic>`. Hard rule: **never edits `main`, never pushes to `main`.**
+3. **Per-turn commit:** after each turn that touched files, server runs `git add -A && git commit -m "<voice-derived message>"`. One turn = one commit. Easy to review and revert per step.
+4. **End-of-session push:** when you say *"that's it"* / *"ship it"* or after 5 minutes of voice idle, server pushes the working branch to `origin`. You pull and review on your desktop later.
+5. **Never auto-PRs and never auto-merges.** Opening a PR is an explicit verbal command (*"open a PR"*); merging is always done from your desktop.
+
+**Cloud touchpoints**
+
+- `git fetch` / `git pull` / `git push` over HTTPS via the Mac's existing GitHub auth.
+- Phase 5 (optional): GitHub MCP server connected to opencode for read PR comments, browse issues, run code search by voice. Read-only by default.
+
+**Edge cases**
+
+- **Repo not cloned yet:** v1.5 — server can `git clone` on demand if the URL is in the registry.
+- **Mac offline / no GitHub access:** pull fails silently, work continues locally, push happens later when connectivity returns.
+- **Conflicts on `voice/...` from a previous session:** server creates a new branch with a `-2` suffix and warns over TTS.
+- **Coworker editing the same repo:** moot — voice rig works on `voice/...`, never their branch.
 
 ---
 
@@ -91,13 +133,16 @@ Backed by research in `research/`. Snapshot:
 - `/turn` returns "you said: <transcript>" via Kokoro.
 - Acceptance: speak something, hear it spoken back accurately.
 
-**Phase 2 — opencode + Claude Sonnet 4.6 integration (1–2 evenings)**
+**Phase 2 — opencode + Claude Sonnet 4.6 integration + git workflow (1–2 evenings)**
 - Run `opencode serve` as a launchd service; FastAPI calls it via opencode-sdk-python.
 - Configure Anthropic provider with prompt caching enabled.
 - Session cache: dict `{user_id: opencode_session_id}` with 10-minute TTL; resume on subsequent turns.
 - opencode permissions config with allow/deny lists scoped to the dev directories.
 - System prompt: *"Be brief. Speak in 1–2 sentences. Avoid code blocks. Bullet results."*
-- Acceptance: *"in audio-to-transcript, what does transcribe.py do?"* → spoken summary.
+- `server/repos.yaml` registry; `/turn` resolves spoken repo name → local path → opencode `cwd`.
+- Session-start hook: `git fetch && git pull --ff-only`, then create/checkout `voice/<date>-<topic>` branch. Refuses to edit on `main`.
+- Per-turn auto-commit on the working branch with a voice-derived message.
+- Acceptance: *"in audio-to-transcript, what does transcribe.py do?"* → spoken summary; first edit-touching turn lands as a commit on a new `voice/...` branch.
 
 **Phase 3 — Streaming + status (1–2 evenings)**
 - Subscribe to opencode's SSE event stream → push assistant text deltas through to Kokoro chunked at clause boundaries.
@@ -110,13 +155,16 @@ Backed by research in `research/`. Snapshot:
 - Hard timeout per turn (~90s).
 - *"Repeat that"* handler that replays last response without burning a model call.
 - Verbal *"use local"* / *"use Claude"* swaps the opencode session backend mid-conversation.
+- *"That's it"* / *"ship it"* (or 5-min idle) → push the working branch to `origin`. Never auto-PRs; never auto-merges.
 - Quiet retry on Tailscale flakes (cell-tower handoffs).
-- Acceptance: drive a 20-minute route, complete 3 real coding tasks.
+- Acceptance: drive a 20-minute route, complete 3 real coding tasks, branch is pushed and reviewable on desktop afterward.
 
 **Phase 5 (optional) — Sharper UX**
 - Custom output style for terse audio.
-- MCP server exposing the repo index / git log for faster context.
-- Whitelist of safe high-level commands (*"ship it"* → run tests + commit on a working branch, never push to main).
+- GitHub MCP server connected to opencode — read PR comments, browse issues, run code search by voice (*"any review comments to address?"*). Read-only by default; PR creation requires explicit *"open a PR"* phrase.
+- On-demand `git clone` if a registered repo URL isn't checked out yet.
+- Verbal repo switching mid-session (*"switch to work-app"*).
+- Whitelist of safe high-level commands (*"run the tests on the working branch"*).
 
 ---
 
@@ -142,10 +190,14 @@ Backed by research in `research/`. Snapshot:
    goes through Siri (~0.5–1s overhead) but is fully hands-free. Probably bind
    both to the same Shortcut.
 
-4. **Repo scope per request:**
-   Explicit per turn (*"in repo X, …"*) vs an `ACTIVE_REPO` env var on the
-   server you can switch verbally? Start explicit; add verbal switch in
-   Phase 5.
+4. **Repo scope per request:** — **RESOLVED.**
+   Explicit per turn via `server/repos.yaml` registry (exact-name match on
+   the spoken repo name). Mid-session verbal switching deferred to Phase 5.
+   Auto-pull at session start, working branch per session
+   (`voice/<date>-<topic>`), per-turn auto-commit, end-of-session push on
+   *"ship it"* / *"that's it"* / 5-min idle. Never edits or pushes to
+   `main`; never auto-PRs. See **GitHub workflow** above for the full
+   lifecycle.
 
 5. **Where does this code live?**
    This repo (`audio-to-transcript`) already has Whisper deps and is a
@@ -160,7 +212,9 @@ Backed by research in `research/`. Snapshot:
 | Risk | Mitigation |
 |---|---|
 | Cell-tower handoff drops a turn | Idempotent `/turn` keyed by client-generated `turn_id`; phone retries on timeout |
-| Claude makes a destructive edit while you're driving | Strict deny list (no `git push`, no `rm -rf`, no `.git/**` edits); operate on a dedicated branch only |
+| Claude makes a destructive edit while you're driving | Strict deny list (no `rm -rf`, no `.git/**` edits); operate only on `voice/<date>-<topic>` branch; never edit `main` |
+| Voice rig pushes to the wrong branch | Server-enforced rule: only `voice/...` branches push, only to `origin`, never force-push, never auto-PR or auto-merge |
+| Auto-pull conflicts with local uncommitted changes | TTS asks: *"you have uncommitted changes, want me to stash?"* — explicit confirmation only |
 | Battery drain from Tailscale on iOS | Keep phone on power; disable exit node; clean MagicDNS config |
 | Road noise wrecks STT | Parakeet EOU model is purpose-built for short noisy commands; fall back to Whisper turbo if accuracy is bad |
 | Long-running tasks block the audio loop | Async job queue: short tasks reply inline; long tasks return *"I'll text you when done"* + push notification |
@@ -187,7 +241,9 @@ voice-rig/
 ├── server/                            ← Phase 0+ FastAPI service (not yet built)
 │   ├── main.py
 │   ├── stt.py
-│   ├── brain.py
+│   ├── brain.py                       ← opencode SDK client + session cache
+│   ├── git_workflow.py                ← repo registry, branch lifecycle, commit/push
+│   ├── repos.yaml                     ← spoken-name → local-path registry
 │   ├── tts.py
 │   └── pyproject.toml
 ├── ios/                               ← Phase 0+ Shortcut export + notes
